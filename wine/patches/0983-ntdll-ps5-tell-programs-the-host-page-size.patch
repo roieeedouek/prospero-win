@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Sun, 6 Dec 2026 12:00:00 +0200
+Subject: [PATCH] ntdll: Tell programs the PS5's host page size.
+
+Windows programs see 4 KiB pages, but the console's are 16 KiB. A program
+that protects pages to learn when they are written, as an Xbox 360
+recomp's GPU caches do (ReXGlue), then makes the other three 4 KiB pages
+of a host page fault on every write: each such write is single-stepped
+(two signals, two mprotect calls). Earthworm Jim HD took about 9,300 of
+them a second and fell to 40-55 fps.
+
+On the PS5, ntdll now sets WINE_HOST_PAGE_SIZE to the host page size
+before the Windows environment is built, the name a PC run already uses
+to ask for larger pages (patch 0510). A program that reads it can watch
+whole host pages; one that doesn't is unchanged.
+---
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 5e60156..2b06080 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4201,6 +4201,19 @@ void virtual_init(void)
+     host_page_mask = host_page_size - 1;
+     TRACE( "host page size: %uk\n", (UINT)host_page_size / 1024 );
+ #endif
++#ifdef __PROSPERO__
++    /* Programs see 4 KiB pages through the Windows API. One that protects
++     * pages to learn when they are written (an emulator's GPU caches) can
++     * watch whole host pages instead, if it knows their size: otherwise a
++     * watched page makes its neighbours in the same host page fault on every
++     * write. Under the name a PC run uses to ask for larger pages. */
++    {
++        char size[16];
++
++        snprintf( size, sizeof(size), "%u", (UINT)host_page_size );
++        setenv( "WINE_HOST_PAGE_SIZE", size, 1 );
++    }
++#endif
+ 
+ #ifdef _WIN64
+     host_addr_space_limit = get_host_addr_space_limit();
+-- 
+2.43.0
