@@ -425,6 +425,17 @@ static int map_section_piece(Section *section, uintptr_t to, size_t bytes, off_t
 
 /* A shared view of a large section, mapped from its direct memory: the
  * address, MAP_FAILED, or NULL when the view is not one of these. */
+/* Says once why a large shared view stays in flexible memory: a refusal
+ * there is what freezes the console later, so it must show in the log. */
+static void refused(const char *why, int error, off_t size)
+{
+    static int logged;
+
+    if (logged++) return;
+    fprintf(stderr, "wine-ps5: section view in flexible memory: %s (errno %d, %lld bytes)\n", why, error,
+            (long long)size);
+}
+
 static void *map_section_view(void *address, size_t bytes, int protection, int fd, off_t offset)
 {
     static int flexible = -1;
@@ -436,8 +447,21 @@ static void *map_section_view(void *address, size_t bytes, int protection, int f
     int status = 0;
 
     if (flexible == -1) flexible = getenv("WINE_PS5_SECTION_FLEXIBLE") != NULL;
-    if (flexible || fd < 0 || fstat(fd, &st) || st.st_size < (off_t)PW_WINE_SECTION_MIN) return NULL;
-    if (st.st_size > (off_t)(SECTION_CHUNKS * PW_WINE_SECTION_CHUNK)) return NULL;
+    if (flexible || fd < 0) return NULL;
+    if (fstat(fd, &st)) {
+        refused("fstat failed", errno, 0);
+        return NULL;
+    }
+    if (st.st_size < (off_t)PW_WINE_SECTION_MIN) {
+        /* A view this large of a smaller file means fstat does not give
+         * the section's size. */
+        if (bytes >= PW_WINE_SECTION_MIN) refused("file smaller than the view", 0, st.st_size);
+        return NULL;
+    }
+    if (st.st_size > (off_t)(SECTION_CHUNKS * PW_WINE_SECTION_CHUNK)) {
+        refused("larger than the chunk table", 0, st.st_size);
+        return NULL;
+    }
     /* The console maps direct memory in whole pages, so a view must start on
      * one in the section as in memory (ntdll reports it as unaligned). */
     if (at % PAGE || offset % PAGE) {
@@ -454,8 +478,12 @@ static void *map_section_view(void *address, size_t bytes, int protection, int f
         status = map_section_piece(section, at + done, piece, offset + (off_t)done);
     }
     pthread_mutex_unlock(&section_lock);
-    if (!section) return NULL;
+    if (!section) {
+        refused("no free section slot", 0, st.st_size);
+        return NULL;
+    }
     if (status) {
+        refused("no direct memory for a chunk", status, st.st_size);
         errno = ENOMEM;
         return MAP_FAILED;
     }
