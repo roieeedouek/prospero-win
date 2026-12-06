@@ -16,8 +16,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include <time.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 
 extern int sceKernelReserveVirtualRange(void **address, size_t bytes, int flags, size_t alignment);
 extern int sceKernelAllocateMainDirectMemory(size_t bytes, size_t alignment, int type, int64_t *offset);
@@ -324,12 +326,156 @@ void __wine_ps5_dmem_region(void *base, size_t size)
     }
 }
 
+/* Large anonymous sections in direct memory.
+ *
+ * Views of a section are MAP_SHARED mappings of the server's shared memory
+ * object, and the console takes the whole of each view from the title's
+ * ~440 MiB of flexible memory the moment it is mapped, written or not
+ * (measured: a 256 MiB view took 256 MiB at once). A ReXGlue recomp maps
+ * about 4 GiB of views of one 4.5 GiB section for the Xbox 360's memory
+ * (Earthworm Jim HD), and the console froze.
+ *
+ * A section of at least SECTION_MIN is backed by direct memory instead, in
+ * chunks of SECTION_CHUNK taken and zeroed the first time a view covers
+ * them; every view of the section maps the same chunks, so they alias as
+ * the views of a Windows section do. The section is known by its object
+ * (device, inode and birth time from fstat): the chunks stay while the
+ * process runs, so a view mapped again sees what was written, and a later
+ * section is a new object. The shared memory object itself is left unused.
+ * WINE_PS5_SECTION_FLEXIBLE keeps every view a file mapping, as before. */
+#ifndef PW_WINE_SECTION_MIN
+#define PW_WINE_SECTION_MIN (256ull << 20)
+#endif
+#ifndef PW_WINE_SECTION_CHUNK
+#define PW_WINE_SECTION_CHUNK (16ull << 20)
+#endif
+enum { SECTIONS = 8, SECTION_CHUNKS = 640 };  /* up to 10 GiB in 16 MiB chunks */
+typedef struct Section {
+    dev_t device;
+    ino_t inode;
+    struct timespec born;
+    size_t bytes;
+    int64_t chunks[SECTION_CHUNKS];  /* direct memory offset, or -1 */
+} Section;
+static Section sections[SECTIONS];
+static unsigned section_count;
+static pthread_mutex_t section_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static struct timespec born_of(const struct stat *st)
+{
+#if defined(__PROSPERO__) || defined(__FreeBSD__)
+    return st->st_birthtim;
+#else
+    return st->st_ctim;
+#endif
+}
+
+static Section *section_of(const struct stat *st)
+{
+    const struct timespec born = born_of(st);
+    Section *section;
+
+    for (unsigned i = 0; i < section_count; i++) {
+        section = &sections[i];
+        if (section->device == st->st_dev && section->inode == st->st_ino &&
+            section->born.tv_sec == born.tv_sec && section->born.tv_nsec == born.tv_nsec)
+            return section;
+    }
+    if (section_count == SECTIONS) return NULL;
+    section = &sections[section_count++];
+    section->device = st->st_dev;
+    section->inode = st->st_ino;
+    section->born = born;
+    section->bytes = (size_t)st->st_size;
+    for (unsigned i = 0; i < SECTION_CHUNKS; i++) section->chunks[i] = -1;
+    fprintf(stderr, "wine-ps5: section of %zu MiB in direct memory\n", section->bytes >> 20);
+    return section;
+}
+
+/* A chunk's direct memory, taken and zeroed the first time it is asked for. */
+static int chunk_of(Section *section, size_t index, int64_t *offset)
+{
+    void *at = NULL;
+
+    if (section->chunks[index] >= 0) {
+        *offset = section->chunks[index];
+        return 0;
+    }
+    if (allocate(NULL, PW_WINE_SECTION_CHUNK, offset)) return -1;
+    if (sceKernelMapDirectMemory(&at, PW_WINE_SECTION_CHUNK, map_protection, 0, *offset, PAGE)) {
+        release(NULL, *offset, PW_WINE_SECTION_CHUNK);
+        return -1;
+    }
+    memset(at, 0, PW_WINE_SECTION_CHUNK);
+    sceKernelMunmap(at, PW_WINE_SECTION_CHUNK);
+    section->chunks[index] = *offset;
+    return 0;
+}
+
+/* One piece of a view that stays inside a chunk: 0, or -1. */
+static int map_section_piece(Section *section, uintptr_t to, size_t bytes, off_t from)
+{
+    const size_t index = (size_t)from / PW_WINE_SECTION_CHUNK;
+    const size_t inside = (size_t)from % PW_WINE_SECTION_CHUNK;
+    int64_t chunk;
+
+    if (index >= SECTION_CHUNKS || chunk_of(section, index, &chunk)) return -1;
+    return map(NULL, to, bytes, chunk + (int64_t)inside);
+}
+
+/* A shared view of a large section, mapped from its direct memory: the
+ * address, MAP_FAILED, or NULL when the view is not one of these. */
+static void *map_section_view(void *address, size_t bytes, int protection, int fd, off_t offset)
+{
+    static int flexible = -1;
+    const size_t span = page_span(address, bytes);
+    uintptr_t at = (uintptr_t)address;
+    struct stat st;
+    Section *section;
+    size_t piece;
+    int status = 0;
+
+    if (flexible == -1) flexible = getenv("WINE_PS5_SECTION_FLEXIBLE") != NULL;
+    if (flexible || fd < 0 || fstat(fd, &st) || st.st_size < (off_t)PW_WINE_SECTION_MIN) return NULL;
+    if (st.st_size > (off_t)(SECTION_CHUNKS * PW_WINE_SECTION_CHUNK)) return NULL;
+    /* The console maps direct memory in whole pages, so a view must start on
+     * one in the section as in memory (ntdll reports it as unaligned). */
+    if (at % PAGE || offset % PAGE) {
+        errno = EINVAL;
+        return MAP_FAILED;
+    }
+    pthread_mutex_lock(&section_lock);
+    section = section_of(&st);
+    for (size_t done = 0; section && !status && done < span; done += piece) {
+        const size_t inside = (size_t)(offset + (off_t)done) % PW_WINE_SECTION_CHUNK;
+
+        piece = PW_WINE_SECTION_CHUNK - inside;
+        if (piece > span - done) piece = span - done;
+        status = map_section_piece(section, at + done, piece, offset + (off_t)done);
+    }
+    pthread_mutex_unlock(&section_lock);
+    if (!section) return NULL;
+    if (status) {
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
+    if (protection != (PROT_READ | PROT_WRITE)) sceKernelMprotect(address, span, protection);
+    /* Inside ntdll's regions the pages are the caller's from now on. */
+    for (uintptr_t end = at + span; at < end; at += piece)
+        if (pw_wine_dmem_split(&dmem, at, end - at, &piece)) (void)pw_wine_dmem_adopt(&dmem, at, piece);
+    return address;
+}
+
 void *__wine_ps5_mmap(void *address, size_t bytes, int protection, int flags, int fd, off_t offset)
 {
     uintptr_t at = page_down(address), end = at + page_span(address, bytes);
     size_t piece;
     int status = 0;
 
+    if (state > 0 && (flags & MAP_SHARED) && (flags & MAP_FIXED) && !(flags & MAP_ANON)) {
+        void *view = map_section_view(address, bytes, protection, fd, offset);
+        if (view) return view;
+    }
     if (state <= 0 || !(flags & MAP_FIXED) || (uintptr_t)address != at ||
         (!pw_wine_dmem_split(&dmem, at, end - at, &piece) && piece == end - at))
         return mmap(address, bytes, protection, flags, fd, offset);
@@ -395,8 +541,9 @@ int __wine_ps5_mprotect(void *address, size_t bytes, int protection)
     for (; at < end; at += piece)
         if (pw_wine_dmem_split(&dmem, at, end - at, &piece))
             status |= pw_wine_dmem_protect(&dmem, at, piece, (unsigned)protection & 7);
-        else
-            status |= mprotect((void *)at, piece, protection);
+        else if (mprotect((void *)at, piece, protection))
+            /* A section's view outside the regions is direct memory too. */
+            status |= sceKernelMprotect((const void *)at, piece, protection) != 0;
     if (status) errno = ENOMEM;
     return status ? -1 : 0;
 }

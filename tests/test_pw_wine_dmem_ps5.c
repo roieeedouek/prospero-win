@@ -193,6 +193,57 @@ static void test_refused(void)
     assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
 }
 
+/* Built with sections from 2 pages and chunks of 4 (the Makefile's rule). */
+enum { CHUNK_PAGES = 4 };
+
+/* A large shared memory object's views are direct memory, one chunk at a
+ * time, and every view of it shows the same bytes. */
+static void test_sections(void)
+{
+    const size_t chunk = CHUNK_PAGES * PAGE;
+    uint8_t *space = space_for(4 * CHUNK_PAGES + 4);
+    /* Volatile: the views alias, which the compiler cannot see. */
+    volatile uint8_t *first = space, *second = space + 2 * chunk, *small;
+    int section = memfd_create("section", 0), little = memfd_create("little", 0);
+    const unsigned before = used();
+    char file_byte = 1;
+
+    assert(section >= 0 && !ftruncate(section, (off_t)(3 * chunk)));
+    assert(little >= 0 && !ftruncate(little, PAGE));
+    /* A view across two chunks takes both, zeroed. */
+    assert(__wine_ps5_mmap((void *)first, chunk + PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, section, 0) ==
+           first);
+    assert(used() == before + 2 * CHUNK_PAGES && first[0] == 0 && first[chunk] == 0);
+    first[0] = 0x61;
+    first[chunk] = 0x62;
+    /* A second view of the same part aliases the first and takes nothing. */
+    assert(__wine_ps5_mmap((void *)second, chunk, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, section,
+                           (off_t)chunk) == second);
+    assert(used() == before + 2 * CHUNK_PAGES && second[0] == 0x62);
+    second[1] = 0x63;
+    assert(first[chunk + 1] == 0x63);
+    /* The object itself was never written. */
+    assert(pread(section, &file_byte, 1, 0) == 1 && file_byte == 0);
+    /* Mapped again after both views are gone, it still holds the bytes. */
+    assert(!__wine_ps5_munmap((void *)first, chunk + PAGE) && !__wine_ps5_munmap((void *)second, chunk));
+    assert(used() == before + 2 * CHUNK_PAGES);
+    assert(__wine_ps5_mmap((void *)second, PAGE, PROT_READ, MAP_SHARED | MAP_FIXED, section, 0) == second);
+    assert(second[0] == 0x61);
+    assert(!__wine_ps5_munmap((void *)second, PAGE));
+    /* A view that starts inside a page cannot be direct memory. */
+    errno = 0;
+    assert(__wine_ps5_mmap((void *)first, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, section, 0x1000) ==
+               MAP_FAILED && errno == EINVAL);
+    /* A small object stays a file mapping. */
+    small = __wine_ps5_mmap((void *)first, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, little, 0);
+    assert(small == first && used() == before + 2 * CHUNK_PAGES);
+    small[0] = 0x64;
+    assert(pread(little, &file_byte, 1, 0) == 1 && file_byte == 0x64);
+    assert(!__wine_ps5_munmap((void *)first, PAGE));
+    close(section);
+    close(little);
+}
+
 static void heap_counters(uint64_t *direct, uint64_t *spilled)
 {
     uint64_t counters[COUNTERS];
@@ -436,8 +487,10 @@ int main(void)
     }
     assert(!__wine_ps5_munmap(base, 8 * PAGE) && used() == 0);
     test_heap();
+    test_sections();
     printf("wine dmem ps5 glue passed: pass-through before and outside the regions, commit, protect, "
            "a mapping across the edge, private and shared file views, munmap, a region given back and taken again, "
-           "a refused self-check, and the heap's blocks in direct memory with headroom and spill\n");
+           "a refused self-check, the heap's blocks in direct memory with headroom and spill, "
+           "and large sections' views aliasing in direct memory\n");
     return 0;
 }
